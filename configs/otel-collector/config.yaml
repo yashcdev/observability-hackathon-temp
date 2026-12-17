@@ -1,0 +1,235 @@
+# OpenTelemetry Collector Contrib 0.167 gateway.
+#
+# One OTLP endpoint (4317 gRPC / 4318 HTTP) for any application or language.
+#   apps --OTLP--> collector --traces--> Tempo (otlp_http)
+#                            --logs----> Loki (native OTLP /otlp)
+#                            --metrics-> Prometheus exporter :8889
+#                            --span_metrics + service_graph connectors--> :8889
+#   hostmetrics + docker_stats give baseline coverage for uninstrumented workloads.
+#
+# Component names follow Collector 0.167 canonical names (span_metrics,
+# service_graph, otlp_http). Batching is exporter-level (sending_queue.batch);
+# the legacy `batch` processor is deprecated and intentionally not used.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /healthz
+
+  # Persistent exporter queue (bounded) so short Tempo/Loki outages and Collector
+  # restarts do not lose telemetry. Stored on the otelcol-queue named volume.
+  file_storage/otel:
+    directory: /var/lib/otelcol/file_storage
+    create_directory: true
+    timeout: 10s
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+  host_metrics:
+    collection_interval: 15s
+    scrapers:
+      cpu: {}
+      memory: {}
+      disk: {}
+      filesystem:
+        exclude_fs_types:
+          fs_types: [autofs, binfmt_misc, bpf, cgroup2, configfs, debugfs, devpts, devtmpfs, fusectl, hugetlbfs, iso9660, mqueue, nsfs, overlay, proc, procfs, pstore, rpc_pipefs, securityfs, selinuxfs, squashfs, sysfs, tracefs]
+          match_type: strict
+        exclude_mount_points:
+          mount_points: ["/dev/*", "/proc/*", "/sys/*", "/run/*"]
+          match_type: regexp
+      load: {}
+      network:
+        exclude:
+          interfaces: [lo]
+          match_type: strict
+      paging: {}
+      # NOTE: the `process` scraper needs /etc/passwd (absent in the scratch image);
+      # use `processes` plus container metrics instead. For real host metrics in
+      # production, mount the host root at /hostfs and set `root_path: /hostfs`.
+      processes: {}
+
+  # Requires /var/run/docker.sock (see docker-compose.yml). Remove this receiver and
+  # its pipeline reference for hardened deployments without Docker socket access.
+  docker_stats:
+    endpoint: unix:///var/run/docker.sock
+    collection_interval: 20s
+    timeout: 5s
+    excluded_images:
+      - "otel/opentelemetry-collector-contrib*"
+      - "grafana/alloy*"
+    container_labels_to_resource_attributes:
+      - strict: com.docker.compose.service
+      - strict: com.docker.compose.project
+
+processors:
+  # Keep first in every ingest pipeline. With a 512 MiB container limit, refuse
+  # new data at 320 MiB+80 MiB rather than being OOM-killed.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 320
+    spike_limit_mib: 80
+
+  # docker_stats puts Compose labels in resource attributes; copy the service name
+  # into service.name when missing so container metrics line up with traces/logs.
+  # Metrics that already have a service.name (OTLP apps) are untouched.
+  transform/container_defaults:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["service.name"], attributes["container.label.com.docker.compose.service"]) where attributes["service.name"] == nil and attributes["container.label.com.docker.compose.service"] != nil
+          - set(attributes["service.namespace"], attributes["container.label.com.docker.compose.project"]) where attributes["service.namespace"] == nil and attributes["container.label.com.docker.compose.project"] != nil
+
+connectors:
+  # RED metrics for every service that emits traces (spanmetrics -> span_metrics).
+  span_metrics:
+    namespace: traces.span.metrics
+    aggregation_temporality: AGGREGATION_TEMPORALITY_CUMULATIVE
+    metrics_flush_interval: 15s
+    metrics_expiration: 5m
+    series_expiration: 5m
+    aggregation_cardinality_limit: 5000
+    histogram:
+      unit: ms
+      explicit:
+        buckets: [2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s, 10s]
+    # Explicit low-cardinality allowlist. Never add url.full, user.id, session.id, etc.
+    dimensions:
+      - name: http.request.method
+      - name: http.route
+      - name: http.response.status_code
+      - name: rpc.method
+      - name: rpc.grpc.status_code
+      - name: db.system
+      - name: db.operation.name
+      - name: server.address
+    exclude_dimensions:
+      - collector.instance.id
+    exemplars:
+      enabled: true
+      max_per_data_point: 5
+
+  # Service-to-service edge metrics from client/server span pairs. Virtual nodes
+  # are derived from db.system/messaging.system for uninstrumented dependencies.
+  service_graph:
+    metrics_flush_interval: 15s
+    latency_histogram_buckets: [2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s]
+    dimensions:
+      - db.system
+      - messaging.system
+    store:
+      ttl: 2s
+      max_items: 5000
+    cache_loop: 1m
+    store_expiration_loop: 2s
+    virtual_node_peer_attributes:
+      - peer.service
+      - db.name
+      - db.system
+      - messaging.system
+    virtual_node_extra_label: true
+
+exporters:
+  # Pull-based Prometheus endpoint scraped by Prometheus (job: otel-collector-metrics).
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    enable_open_metrics: true           # exposes exemplars for trace drilldown
+    translation_strategy: UnderscoreEscapingWithSuffixes
+    metric_expiration: 2m
+    resource_constant_labels:
+      included:
+        - service.name
+        - service.namespace
+        - service.version
+        - deployment.environment.name
+        - telemetry.sdk.language
+        - host.name
+
+  # Loki 3.x native OTLP receiver. otlp_http appends /v1/logs -> /otlp/v1/logs.
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+    compression: gzip
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+      multiplier: 1.5
+    sending_queue:
+      enabled: true
+      sizer: items
+      queue_size: 50000
+      num_consumers: 4
+      storage: file_storage/otel
+      batch:
+        enabled: true
+        sizer: items
+        min_size: 256
+        max_size: 2048
+        flush_timeout: 1s
+
+  # Tempo OTLP HTTP receiver. otlp_http appends /v1/traces -> /v1/traces.
+  otlp_http/tempo:
+    endpoint: http://tempo:4318
+    compression: gzip
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+      multiplier: 1.5
+    sending_queue:
+      enabled: true
+      sizer: items
+      queue_size: 50000
+      num_consumers: 4
+      storage: file_storage/otel
+      batch:
+        enabled: true
+        sizer: items
+        min_size: 512
+        max_size: 2048
+        flush_timeout: 1s
+
+service:
+  extensions: [health_check, file_storage/otel]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_http/tempo, span_metrics, service_graph]
+    # Keep app/host metrics separate from connector-derived metrics. Never send
+    # derived metrics back through OTLP (would duplicate series and loop).
+    metrics/apps:
+      receivers: [otlp, host_metrics, docker_stats]
+      processors: [memory_limiter, transform/container_defaults]
+      exporters: [prometheus]
+    metrics/span_metrics:
+      receivers: [span_metrics]
+      exporters: [prometheus]
+    metrics/service_graph:
+      receivers: [service_graph]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_http/loki]

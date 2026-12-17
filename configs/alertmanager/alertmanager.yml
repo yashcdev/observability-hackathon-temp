@@ -1,0 +1,38 @@
+# Alertmanager 0.35 configuration (validated with amtool check-config).
+# Default receiver is the AIOps sidecar webhook: it stores active alerts and
+# (optionally) auto-triages them and annotates Grafana. Alerts remain visible in
+# Alertmanager and Grafana even if the sidecar is down.
+#
+# Alertmanager does not expand environment variables here. For Slack/email in
+# production, use *_file fields mounted from Docker secrets (see docs/PRODUCTION.md).
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: aiops-webhook
+  group_by: ["alertname", "service_name", "job", "severity"]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+  routes:
+    - receiver: aiops-webhook
+      matchers:
+        - severity="critical"
+      group_wait: 5s
+      repeat_interval: 30m
+      continue: false
+
+receivers:
+  - name: aiops-webhook
+    webhook_configs:
+      - url: "http://aiops:8080/api/alerts/webhook"
+        send_resolved: true
+        max_alerts: 0
+        timeout: 5s
+
+inhibit_rules:
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal: ["alertname", "service_name", "job"]

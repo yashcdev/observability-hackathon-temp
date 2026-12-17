@@ -1,0 +1,164 @@
+# Alert rules for the OTel-native stack.
+# Symptoms (error ratio, SLO burn, latency, synthetic failures) page on-call;
+# causes (collector queue, backend target down) inform diagnosis.
+# Timings are tuned for a responsive hackathon demo. See docs/PRODUCTION.md for
+# longer production windows (5m-15m) and SLO burn-rate tiers.
+groups:
+  - name: otel-service-alerts
+    interval: 15s
+    rules:
+      - alert: ServiceHighErrorRate
+        expr: |
+          (service:span_error_ratio:ratio2m > 0.05)
+          and (service:span_calls:rate2m > 0.05)
+        for: 45s
+        keep_firing_for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.service_name }} error ratio is {{ $value | humanizePercentage }}"
+          description: "Server-span error ratio exceeded 5% over a 2-minute window for 45 seconds (currently {{ $value | humanizePercentage }}). Open Service 360, then inspect failing spans in Tempo and correlated error logs in Loki."
+          dashboard_url: "http://localhost:3000/d/service-360?var-service={{ $labels.service_name }}&from=now-30m&to=now"
+          runbook_url: "docs/RUNBOOK.md#servicehigherrorrate"
+
+      - alert: ServiceErrorBudgetFastBurn
+        expr: |
+          (service:slo_error_budget_burn2m > 6)
+          and (service:span_error_ratio:ratio2m > 0.01)
+          and (service:span_calls:rate2m > 0.05)
+        for: 1m
+        labels:
+          severity: warning
+          slo: "99"
+        annotations:
+          summary: "{{ $labels.service_name }} is burning its 99% SLO error budget at {{ $value | printf \"%.1f\" }}x"
+          description: "The 2-minute error-budget burn rate is above 6x. Determine whether the error rate is sustained and run AIOps triage for the likely cause."
+          dashboard_url: "http://localhost:3000/d/service-360?var-service={{ $labels.service_name }}&from=now-30m&to=now"
+          runbook_url: "docs/RUNBOOK.md#serviceerrorbudgetfastburn"
+
+      - alert: ServiceHighLatencyP95
+        expr: |
+          (service:span_latency_p95:seconds5m > 1.2)
+          and (service:span_calls:rate5m > 0.05)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service_name }} p95 latency is {{ $value | humanizeDuration }}"
+          description: "p95 server-span latency is above 1.2s for 2 minutes. Check slow routes, dependency spans, and runtime saturation before assuming the application is at fault."
+          dashboard_url: "http://localhost:3000/d/service-360?var-service={{ $labels.service_name }}&from=now-30m&to=now"
+          runbook_url: "docs/RUNBOOK.md#servicehighlatencyp95"
+
+      - alert: ServiceHighLatencyP99
+        expr: |
+          (service:span_latency_p99:seconds5m > 2.5)
+          and (service:span_calls:rate5m > 0.05)
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service_name }} p99 latency is {{ $value | humanizeDuration }}"
+          description: "p99 server-span latency is above 2.5s for 3 minutes. Inspect the slowest traces and downstream client spans in Tempo."
+          dashboard_url: "http://localhost:3000/d/service-360?var-service={{ $labels.service_name }}&from=now-30m&to=now"
+          runbook_url: "docs/RUNBOOK.md#servicehighlatencyp99"
+
+      - alert: NoServiceSpansFlowing
+        expr: |
+          absent(service:span_calls:rate5m)
+          or (sum(service:span_calls:rate5m) == 0)
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No service span metrics are flowing into Prometheus"
+          description: "No server-span traffic has been recorded for 3 minutes. Check the demo load generator, OTel Collector health and exporter, and the Prometheus scrape target otel-collector-metrics."
+          dashboard_url: "http://localhost:3000/d/collector-health?from=now-15m&to=now"
+          runbook_url: "docs/RUNBOOK.md#noservicespansflowing"
+
+  - name: observability-platform-alerts
+    interval: 15s
+    rules:
+      - alert: ObservabilityBackendDown
+        expr: up{job=~"loki|tempo|alertmanager|blackbox"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Observability backend {{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.job }} at {{ $labels.instance }}. Check container health and logs; telemetry ingestion or alert delivery may be interrupted."
+          dashboard_url: "http://localhost:3000/d/collector-health?from=now-15m&to=now"
+          runbook_url: "docs/RUNBOOK.md#observabilitybackenddown"
+
+      - alert: CollectorMetricsEndpointDown
+        expr: up{job="otel-collector-metrics"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OTel Collector metrics endpoint is not scrapeable"
+          description: "Prometheus cannot scrape the Collector Prometheus exporter (:8889). App metrics, span metrics, and service graph are unavailable while this persists."
+          dashboard_url: "http://localhost:3000/d/collector-health?from=now-15m&to=now"
+          runbook_url: "docs/RUNBOOK.md#collectormetricsendpointdown"
+
+      - alert: CollectorInternalMetricsDown
+        expr: up{job="otel-collector-internal"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OTel Collector internal telemetry endpoint is down"
+          description: "Prometheus cannot scrape otel-collector:8888, so Collector queue and drop metrics are missing."
+          dashboard_url: "http://localhost:3000/d/collector-health?from=now-15m&to=now"
+          runbook_url: "docs/RUNBOOK.md#collectorinternalmetricsdown"
+
+      - alert: CollectorExporterQueueNearCapacity
+        expr: |
+          max by (exporter, data_type) (
+            otelcol_exporter_queue_size
+            / (otelcol_exporter_queue_capacity > 0)
+          ) > 0.8
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OTel Collector {{ $labels.exporter }} queue is {{ $value | humanizePercentage }} full"
+          description: "The exporter queue for {{ $labels.data_type }} data is above 80% capacity. Check Tempo/Loki health and Collector logs for retry pressure before data is dropped."
+          dashboard_url: "http://localhost:3000/d/collector-health?from=now-15m&to=now"
+          runbook_url: "docs/RUNBOOK.md#collectorexporterqueuenearcapacity"
+
+      - alert: CollectorExporterDroppingData
+        expr: |
+          sum by (exporter) (rate(otelcol_exporter_enqueue_failed_spans[5m])) > 0
+          or sum by (exporter) (rate(otelcol_exporter_enqueue_failed_log_records[5m])) > 0
+          or sum by (exporter) (rate(otelcol_exporter_enqueue_failed_metric_points[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OTel Collector exporter {{ $labels.exporter }} is dropping data"
+          description: "Exporter queue enqueue failures are increasing for {{ $labels.exporter }}. Telemetry is being dropped; restore the downstream backend or raise queue capacity carefully."
+          dashboard_url: "http://localhost:3000/d/collector-health?from=now-15m&to=now"
+          runbook_url: "docs/RUNBOOK.md#collectorexporterdroppingdata"
+
+      - alert: CollectorRefusingTelemetry
+        expr: collector:receiver_refused:rate5m > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OTel Collector receiver {{ $labels.receiver }} is refusing telemetry"
+          description: "The receiver {{ $labels.receiver }} is refusing incoming data (memory pressure, malformed payloads, or downstream backpressure)."
+          dashboard_url: "http://localhost:3000/d/collector-health?from=now-15m&to=now"
+          runbook_url: "docs/RUNBOOK.md#collectorrefusingtelemetry"
+
+      - alert: SyntheticProbeFailing
+        expr: |
+          probe_success{job=~"synthetic-health|synthetic-external"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Synthetic probe failing for {{ $labels.service_name }}"
+          description: "Blackbox probe {{ $labels.instance }} has failed for 1 minute. Check the target service health and dependencies; compare with server-side RED metrics."
+          dashboard_url: "http://localhost:3000/d/synthetic-monitoring?var-service={{ $labels.service_name }}&from=now-30m&to=now"
+          runbook_url: "docs/RUNBOOK.md#syntheticprobefailing"

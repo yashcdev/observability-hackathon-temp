@@ -1,0 +1,89 @@
+// Grafana Alloy 1.23.0 — stdout/stderr log fallback for UNINSTRUMENTED containers.
+//
+// Containers that already export logs over OTLP opt out with the Docker label
+// `otel.logs.exclude=true` (all core stack services and the OTel-native demo apps
+// carry that label in docker-compose.yml). Any other container in the Compose
+// project is discovered automatically; its stdout/stderr is mapped to service.name
+// from the Compose service label and sent through the OTel Collector so it lands
+// in Loki alongside OTLP logs with the same service_name index label.
+
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "15s"
+}
+
+// Relabel at discovery time so excluded containers are never tailed and the
+// derived labels (container, compose_service, compose_project) are attached to
+// every log stream. loki.source.docker consumes `.output`, not `.targets`.
+discovery.relabel "docker_logs" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_otel_logs_exclude"]
+    regex         = "true"
+    action        = "drop"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/?(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex         = "(.+)"
+    target_label  = "compose_service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = "(.+)"
+    target_label  = "compose_project"
+  }
+}
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.docker_logs.output
+  forward_to = [otelcol.receiver.loki.logs.receiver]
+}
+
+otelcol.receiver.loki "logs" {
+  labels_as_resource_attributes = true
+
+  output {
+    logs = [otelcol.processor.transform.logs.input]
+  }
+}
+
+otelcol.processor.transform "logs" {
+  error_mode = "ignore"
+
+  log_statements {
+    context = "resource"
+    statements = [
+      `set(attributes["service.name"], attributes["compose_service"]) where attributes["compose_service"] != nil`,
+      `set(attributes["service.name"], attributes["container"]) where attributes["service.name"] == nil and attributes["container"] != nil`,
+      `set(attributes["service.namespace"], attributes["compose_project"]) where attributes["compose_project"] != nil`,
+      `set(attributes["deployment.environment.name"], "local") where attributes["deployment.environment.name"] == nil`,
+      `delete_key(attributes, "compose_service")`,
+      `delete_key(attributes, "compose_project")`,
+      `delete_key(attributes, "container")`,
+    ]
+  }
+
+  output {
+    logs = [otelcol.exporter.otlphttp.collector.input]
+  }
+}
+
+otelcol.exporter.otlphttp "collector" {
+  client {
+    endpoint = "http://otel-collector:4318"
+
+    tls {
+      insecure = true
+    }
+  }
+}

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>AIOps Console</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <h1>AIOps Console</h1>
+        <span class="muted">OTel observability copilot</span>
+      </div>
+      <div class="status-bar" id="status-bar" aria-live="polite"></div>
+      <div class="topbar-actions">
+        <a id="grafana-link" class="btn btn-ghost" href="http://localhost:3000" target="_blank" rel="noopener">Open Grafana</a>
+        <button id="refresh-btn" type="button" class="btn btn-secondary">Refresh</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="panel services-panel" aria-labelledby="services-title">
+        <div class="panel-head">
+          <h2 id="services-title">Services</h2>
+          <span class="muted small" id="services-meta">Loading…</span>
+        </div>
+        <div id="services-list" class="service-list"></div>
+      </aside>
+
+      <section class="workspace" aria-label="Service workspace">
+        <div class="panel control-panel">
+          <div class="control-grid">
+            <label class="field">
+              <span>Service</span>
+              <select id="service-select"></select>
+            </label>
+            <label class="field">
+              <span>Environment</span>
+              <select id="environment-select"></select>
+            </label>
+            <label class="field">
+              <span>Time range</span>
+              <select id="window-select">
+                <option value="15">Last 15 minutes</option>
+                <option value="30" selected>Last 30 minutes</option>
+                <option value="60">Last 60 minutes</option>
+                <option value="120">Last 2 hours</option>
+              </select>
+            </label>
+            <div class="control-actions">
+              <button id="triage-btn" type="button" class="btn btn-primary">Run triage</button>
+              <button id="dashboard-btn" type="button" class="btn btn-secondary">Generate dashboard</button>
+              <button id="dashboard-open-btn" type="button" class="btn btn-ghost" hidden>Open dashboard ↗</button>
+            </div>
+          </div>
+          <div class="quick-links" id="quick-links"></div>
+        </div>
+
+        <div id="triage-placeholder" class="panel placeholder">
+          <p>Select a service and run triage. Evidence comes from Prometheus (RED metrics and alerts), Loki (error logs), and Tempo (failed and slow traces).</p>
+          <p class="muted">Offline heuristic mode is always available. Set <code>AI_API_KEY</code> and <code>AI_MODEL</code> to add LLM enrichment.</p>
+        </div>
+
+        <article id="triage-result" class="panel triage-result" aria-live="polite" hidden></article>
+
+        <div class="two-col">
+          <section class="panel alerts-panel" aria-labelledby="alerts-title">
+            <div class="panel-head">
+              <h2 id="alerts-title">Active alerts</h2>
+              <span class="muted small">Alertmanager webhook</span>
+            </div>
+            <div id="alerts-list" class="alerts-list"></div>
+          </section>
+
+          <section class="panel ask-panel" aria-labelledby="ask-title">
+            <div class="panel-head">
+              <h2 id="ask-title">Ask about this service</h2>
+            </div>
+            <form id="ask-form" class="ask-form">
+              <label class="sr-only" for="ask-input">Question</label>
+              <input
+                id="ask-input"
+                type="text"
+                maxlength="1000"
+                autocomplete="off"
+                placeholder="e.g. Why is checkout slow?"
+              />
+              <button id="ask-btn" type="submit" class="btn btn-secondary">Ask</button>
+            </form>
+            <div class="suggestions" id="ask-suggestions">
+              <button type="button" class="chip-btn" data-question="Why is this service failing?">Why is it failing?</button>
+              <button type="button" class="chip-btn" data-question="Where is latency coming from?">Where is latency from?</button>
+              <button type="button" class="chip-btn" data-question="Give me a health summary.">Health summary</button>
+            </div>
+            <div id="ask-answer" class="ask-answer" hidden></div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <script src="app.js" defer></script>
+  </body>
+</html>

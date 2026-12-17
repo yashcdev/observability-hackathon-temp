@@ -1,0 +1,53 @@
+# Tempo 3.1 single-binary configuration (validated against grafana/tempo:3.1.2).
+# Tempo stores traces only. RED metrics and the service graph are generated in the
+# OTel Collector, so Tempo's metrics-generator is explicitly disabled.
+stream_over_http_enabled: true
+
+server:
+  http_listen_port: 3200
+  grpc_listen_port: 9095
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+
+storage:
+  trace:
+    backend: local
+    blocklist_poll: 5m
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: 168h          # 7 days
+
+backend_worker:
+  compaction:
+    block_retention: 168h
+    compacted_block_retention: 1h
+    compaction_window: 1h
+
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 30000000
+      burst_size_bytes: 30000000
+      max_traces_per_user: 10000
+    global:
+      max_bytes_per_trace: 5000000
+    metrics_generator:
+      processors: []                   # Collector owns span metrics + service graph
+
+usage_report:
+  reporting_enabled: false
