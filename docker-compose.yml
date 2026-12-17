@@ -1,0 +1,522 @@
+# OTel-native, AI-assisted, plug-and-play observability stack.
+#
+#   cp .env.example .env      # optional; safe defaults work out of the box
+#   docker compose up -d --build
+#   docker compose ps         # wait for services to become healthy
+#
+# Host UIs are bound to 127.0.0.1 by default. Pin/override ports in .env.
+name: ${COMPOSE_PROJECT_NAME:-o11y}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# Apply to stack containers and OTel-native apps so Alloy does not duplicate their
+# logs. New, uninstrumented containers you add without this label are collected.
+x-log-exclude: &log-exclude
+  otel.logs.exclude: "true"
+
+x-otel-endpoint-env: &otel-endpoint-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_TRACES_EXPORTER: otlp
+  OTEL_METRICS_EXPORTER: otlp
+  OTEL_LOGS_EXPORTER: otlp
+  OTEL_METRIC_EXPORT_INTERVAL: "10000"
+  OTEL_BSP_SCHEDULE_DELAY: "1000"
+  OTEL_BLRP_SCHEDULE_DELAY: "1000"
+  OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=local,service.namespace=observability-hackathon,service.version=1.0.0
+
+services:
+  # ------------------------------------------------------------------ data tier
+  postgres:
+    image: postgres:18.7-alpine3.25
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-inventory}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-inventory-local-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-inventory}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    networks: [data]
+    labels: *log-exclude
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    mem_limit: 256m
+    cpus: 0.75
+    pids_limit: 256
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  # -------------------------------------------------------------- demo services
+  inventory-api:
+    build: ./apps/inventory-api
+    environment:
+      <<: *otel-endpoint-env
+      OTEL_SERVICE_NAME: inventory-api
+      SERVICE_VERSION: "1.0.0"
+      DEPLOYMENT_ENVIRONMENT: local
+      PORT: "3000"
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-inventory}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-inventory-local-change-me}
+      PGDATABASE: ${POSTGRES_DB:-inventory}
+      INVENTORY_DB_ERROR_RATE: ${INVENTORY_DB_ERROR_RATE:-0.002}
+      INVENTORY_DB_DELAY_MS: ${INVENTORY_DB_DELAY_MS:-0}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${INVENTORY_PORT:-8082}:3000"
+    expose: ["3000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    networks: [apps, data]
+    labels: *log-exclude
+    logging: *default-logging
+    mem_limit: 256m
+    cpus: 0.75
+    pids_limit: 256
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+  checkout-api:
+    build: ./apps/checkout-api
+    environment:
+      <<: *otel-endpoint-env
+      OTEL_SERVICE_NAME: checkout-api
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
+      OTEL_PYTHON_FASTAPI_EXCLUDED_URLS: health,healthz
+      INVENTORY_URL: http://inventory-api:3000
+      PAYMENT_ERROR_RATE: ${PAYMENT_ERROR_RATE:-0.005}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      LOG_LEVEL: INFO
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${CHECKOUT_PORT:-8089}:8000"
+    expose: ["8000"]
+    depends_on:
+      inventory-api:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    networks: [apps]
+    labels: *log-exclude
+    logging: *default-logging
+    mem_limit: 256m
+    cpus: 0.75
+    pids_limit: 256
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+
+  loadgen:
+    build: ./apps/loadgen
+    environment:
+      TARGET_URL: http://checkout-api:8000
+      LOADGEN_CONCURRENCY: ${LOADGEN_CONCURRENCY:-2}
+      LOADGEN_INTERVAL_SECONDS: ${LOADGEN_INTERVAL_SECONDS:-0.35}
+      LOADGEN_TIMEOUT_SECONDS: "5"
+    depends_on:
+      checkout-api:
+        condition: service_healthy
+    networks: [apps]
+    labels: *log-exclude
+    logging: *default-logging
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 64
+    read_only: true
+    tmpfs: ["/tmp:size=8m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------- telemetry fabric
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    # Root is needed locally to read /var/run/docker.sock for docker_stats and to
+    # write the persistent queue volume. See docs/PRODUCTION.md for the hardened
+    # non-root variant (socket proxy / no docker_stats).
+    user: "0:0"
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    environment:
+      GOMEMLIMIT: 400MiB
+    volumes:
+      - ./configs/otel-collector/config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - otelcol-queue:/var/lib/otelcol/file_storage
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${OTLP_GRPC_PORT:-4317}:4317"     # OTLP gRPC
+      - "${BIND_IP:-127.0.0.1}:${OTLP_HTTP_PORT:-4318}:4318"     # OTLP HTTP
+      - "${BIND_IP:-127.0.0.1}:${OTEL_HEALTH_PORT:-13133}:13133" # health_check /healthz
+      - "${BIND_IP:-127.0.0.1}:${OTEL_METRICS_PORT:-8889}:8889"  # Prometheus exporter
+    expose: ["8888"]
+    depends_on:
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+    networks: [apps, observability]
+    labels: *log-exclude
+    logging: *default-logging
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 512
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # NOTE: the official image is FROM scratch (no shell/curl/wget), so there is no
+    # in-container healthcheck. Blackbox probes /healthz externally and Prometheus
+    # scrapes :8888 and :8889; see alerts CollectorMetricsEndpointDown.
+
+  alloy:
+    image: grafana/alloy:v1.23.0
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./configs/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${ALLOY_UI_PORT:-12345}:12345"
+    depends_on:
+      otel-collector:
+        condition: service_started
+    networks: [apps, observability]
+    labels: *log-exclude
+    logging: *default-logging
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 256
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    # /var/lib/alloy/data is initialized owned by UID 473 (image default); root
+    # keeps Docker socket access and needs these caps to write the positions DB.
+    cap_add: [DAC_OVERRIDE, CHOWN, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------ metrics
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --enable-feature=exemplar-storage
+    environment:
+      GOMEMLIMIT: 600MiB
+    volumes:
+      - ./configs/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./configs/prometheus/rules:/etc/prometheus/rules:ro
+      - ./configs/prometheus/targets:/etc/prometheus/targets:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      otel-collector:
+        condition: service_started
+      alertmanager:
+        condition: service_healthy
+    networks: [observability]
+    labels: *log-exclude
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 15s
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 512
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --cluster.listen-address=
+    volumes:
+      - ./configs/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${ALERTMANAGER_PORT:-9093}:9093"
+    networks: [observability]
+    labels: *log-exclude
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 256
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  blackbox:
+    image: prom/blackbox-exporter:v0.30.0
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    user: "65534:65534"
+    volumes:
+      - ./configs/blackbox/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    expose: ["9115"]
+    # Needs observability (scraped by Prometheus) and apps (probes app health URLs).
+    networks: [observability, apps]
+    labels: *log-exclude
+    logging: *default-logging
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 128
+    read_only: true
+    tmpfs: ["/tmp:size=8m"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------ logs
+  # One-shot init: the Loki image has no /var/loki, so a fresh named volume is
+  # root-owned. Chown it to Loki's UID 10001 before Loki starts as non-root.
+  loki-init:
+    image: busybox:1.38.0
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /var/loki && chown -R 10001:10001 /var/loki"]
+    volumes:
+      - loki-data:/var/loki
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    restart: "no"
+
+  loki:
+    image: grafana/loki:3.7.11
+    user: "10001:10001"
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    environment:
+      GOMEMLIMIT: 384MiB
+    volumes:
+      - ./configs/loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/var/loki
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${LOKI_PORT:-3100}:3100"
+    expose: ["3100"]
+    depends_on:
+      loki-init:
+        condition: service_completed_successfully
+    networks: [observability]
+    labels: *log-exclude
+    logging: *default-logging
+    healthcheck:
+      # Distroless image: no shell/curl/wget. Use Loki's built-in health client.
+      test: ["CMD", "/usr/bin/loki", "-health", "-health.url=http://127.0.0.1:3100/ready"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 512
+    read_only: true
+    tmpfs: ["/tmp:size=32m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  # ------------------------------------------------------------------ traces
+  tempo:
+    image: grafana/tempo:3.1.2
+    # Image default user 10001 owns /var/tempo (initialized into the named volume).
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    environment:
+      GOMEMLIMIT: 384MiB
+    volumes:
+      - ./configs/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${TEMPO_PORT:-3200}:3200"
+    expose: ["3200", "4317", "4318"]
+    networks: [observability]
+    labels: *log-exclude
+    logging: *default-logging
+    healthcheck:
+      # Distroless image: use Tempo's built-in health client against /ready.
+      test: ["CMD", "/tempo", "-health", "-health.url=http://127.0.0.1:3200/ready"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 512
+    read_only: true
+    tmpfs: ["/tmp:size=32m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  # ------------------------------------------------------------------ visualise
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_DEFAULT_THEME: dark
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_SAMESITE: lax
+      GF_SECURITY_COOKIE_SECURE: "false"       # local HTTP; set true behind TLS
+      GF_SECURITY_STRICT_TRANSPORT_SECURITY: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_ANALYTICS_NEWS_FEED_ENABLED: "false"
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-http://localhost:3000}
+      GF_SERVER_DOMAIN: localhost
+      GF_LOG_MODE: console
+      GF_LOG_LEVEL: warn
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/platform-overview.json
+    volumes:
+      - ./configs/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+      - grafana-plugins:/usr/share/grafana/data/plugins-bundled
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      alertmanager:
+        condition: service_healthy
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+    networks: [observability]
+    labels: *log-exclude
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 512
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------ AI layer
+  aiops:
+    build: ./apps/aiops
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      TEMPO_URL: http://tempo:3200
+      GRAFANA_URL: http://grafana:3000
+      GRAFANA_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GRAFANA_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GRAFANA_TOKEN: ${GRAFANA_TOKEN:-}
+      GRAFANA_FOLDER_UID: ai-generated
+      GRAFANA_FOLDER_TITLE: AI Generated
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_BASE_URL: ${AI_BASE_URL:-https://api.openai.com/v1}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-25}
+      DISCOVERY_INTERVAL_SECONDS: ${DISCOVERY_INTERVAL_SECONDS:-20}
+      AUTO_GENERATE_DASHBOARDS: ${AUTO_GENERATE_DASHBOARDS:-true}
+      AUTO_TRIAGE: ${AUTO_TRIAGE:-true}
+      AUTO_TRIAGE_COOLDOWN_SECONDS: ${AUTO_TRIAGE_COOLDOWN_SECONDS:-90}
+      ANNOTATE_INCIDENTS: ${ANNOTATE_INCIDENTS:-true}
+      TRIAGE_WINDOW_MINUTES: ${TRIAGE_WINDOW_MINUTES:-30}
+      MAX_LOG_SAMPLES: ${MAX_LOG_SAMPLES:-10}
+      MAX_TRACES_PER_QUERY: ${MAX_TRACES_PER_QUERY:-4}
+      REDACT_EVIDENCE: ${REDACT_EVIDENCE:-true}
+      PUBLIC_GRAFANA_URL: ${PUBLIC_GRAFANA_URL:-http://localhost:3000}
+      PUBLIC_AIOPS_URL: ${PUBLIC_AIOPS_URL:-http://localhost:8088}
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${AIOPS_PORT:-8088}:8080"
+    depends_on:
+      grafana:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+    networks: [observability]
+    # Lets the sidecar reach an OpenAI-compatible server on the host (e.g. Ollama).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    labels: *log-exclude
+    logging: *default-logging
+    mem_limit: 256m
+    cpus: 0.75
+    pids_limit: 256
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+networks:
+  apps:
+    name: ${COMPOSE_PROJECT_NAME:-o11y}-apps
+  observability:
+    name: ${COMPOSE_PROJECT_NAME:-o11y}-observability
+  data:
+    name: ${COMPOSE_PROJECT_NAME:-o11y}-data
+    internal: true
+
+volumes:
+  postgres-data:
+  prometheus-data:
+  alertmanager-data:
+  loki-data:
+  tempo-data:
+  grafana-data:
+  grafana-plugins:
+  otelcol-queue:
+  alloy-data:

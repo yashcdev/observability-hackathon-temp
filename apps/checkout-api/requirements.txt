@@ -1,0 +1,9 @@
+fastapi==0.168.1
+uvicorn==0.58.0
+httpx==0.29.0
+opentelemetry-distro==0.67b1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+opentelemetry-instrumentation-logging==0.67b1
+opentelemetry-instrumentation-system-metrics==0.67b1

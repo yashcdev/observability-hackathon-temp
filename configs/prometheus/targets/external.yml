@@ -1,0 +1,11 @@
+# External HTTP targets for Blackbox synthetic probes (file_sd, hot-reloaded).
+# Add entries and Prometheus picks them up within ~30 seconds:
+#
+# - targets:
+#     - https://example.com/health
+#   labels:
+#     check: public
+#     team: payments
+#
+# An empty list is valid and disables the synthetic-external job.
+[]

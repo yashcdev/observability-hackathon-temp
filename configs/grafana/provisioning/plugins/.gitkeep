@@ -1,0 +1,1 @@
+# Keeps the provisioning directory present so Grafana does not log a missing-directory error.

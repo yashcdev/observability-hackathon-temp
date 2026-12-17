@@ -1,0 +1,1 @@
+# Keeps the provisioning directory present. Alert rules live in configs/prometheus/rules.

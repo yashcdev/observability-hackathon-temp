@@ -1,0 +1,40 @@
+# Copy this snippet into your own Compose override (or merge into docker-compose.yml)
+# to onboard a new application. Usage:
+#
+#   docker compose -f docker-compose.yml -f examples/compose.override.otel.yml up -d --build my-service
+#
+# Replace `build`/`image`, ports and any app-specific settings. Remove the
+# `otel.logs.exclude` label if the app logs only to stdout (Alloy will ship it).
+services:
+  my-service:
+    build: ./my-service            # or: image: your-org/my-service:1.2.3
+    # ports:
+    #   - "${BIND_IP:-127.0.0.1}:8090:8080"
+    environment:
+      OTEL_SERVICE_NAME: my-service
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_METRICS_EXPORTER: otlp
+      OTEL_LOGS_EXPORTER: otlp
+      # Python only: emit stable HTTP metrics/spans. Harmless for other SDKs.
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      OTEL_BSP_SCHEDULE_DELAY: "1000"
+      OTEL_BLRP_SCHEDULE_DELAY: "1000"
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=local,service.version=1.0.0
+    networks: [apps]
+    labels:
+      otel.logs.exclude: "true"   # app exports logs via OTLP -> keep Alloy from duplicating stdout
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: 256m
+    cpus: 0.5
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    depends_on:
+      otel-collector:
+        condition: service_started

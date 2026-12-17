@@ -1,0 +1,86 @@
+# Generic OTel span-metric recording rules.
+# Labels come from the Collector span_metrics connector (service_name, span_kind,
+# status_code). Duration buckets are milliseconds; outputs are converted to seconds.
+groups:
+  - name: otel-service-recording
+    interval: 15s
+    rules:
+      - record: service:span_calls:rate5m
+        expr: |
+          sum by (service_name) (
+            rate(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}[5m])
+          )
+
+      - record: service:span_errors:rate5m
+        expr: |
+          sum by (service_name) (
+            rate(traces_span_metrics_calls_total{
+              span_kind="SPAN_KIND_SERVER",
+              status_code="STATUS_CODE_ERROR"
+            }[5m])
+          )
+
+      - record: service:span_error_ratio:ratio5m
+        expr: |
+          (service:span_errors:rate5m or 0 * service:span_calls:rate5m)
+          / service:span_calls:rate5m
+
+      - record: service:span_latency_p95:seconds5m
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, service_name) (
+              rate(traces_span_metrics_duration_milliseconds_bucket{span_kind="SPAN_KIND_SERVER"}[5m])
+            )
+          ) / 1000
+
+      - record: service:span_latency_p99:seconds5m
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le, service_name) (
+              rate(traces_span_metrics_duration_milliseconds_bucket{span_kind="SPAN_KIND_SERVER"}[5m])
+            )
+          ) / 1000
+
+      # Burn rate relative to a 99% availability SLO (1% error budget).
+      # >1 means the budget is being consumed faster than it replenishes.
+      - record: service:slo_error_budget_burn5m
+        expr: service:span_error_ratio:ratio5m / 0.01
+
+      # Fast 2m variants used by the demo-friendly alert rules so a short fault
+      # burst crosses the threshold quickly. Keep 5m variants for dashboards and
+      # use multi-window burn rates in production (docs/SLO.md).
+      - record: service:span_calls:rate2m
+        expr: |
+          sum by (service_name) (
+            rate(traces_span_metrics_calls_total{span_kind="SPAN_KIND_SERVER"}[2m])
+          )
+
+      - record: service:span_errors:rate2m
+        expr: |
+          sum by (service_name) (
+            rate(traces_span_metrics_calls_total{
+              span_kind="SPAN_KIND_SERVER",
+              status_code="STATUS_CODE_ERROR"
+            }[2m])
+          )
+
+      - record: service:span_error_ratio:ratio2m
+        expr: |
+          (service:span_errors:rate2m or 0 * service:span_calls:rate2m)
+          / service:span_calls:rate2m
+
+      - record: service:slo_error_budget_burn2m
+        expr: service:span_error_ratio:ratio2m / 0.01
+
+  - name: otel-collector-recording
+    interval: 15s
+    rules:
+      - record: collector:receiver_refused:rate5m
+        expr: |
+          sum by (receiver) (
+            rate(otelcol_receiver_refused_spans[5m])
+            or rate(otelcol_receiver_refused_metric_points[5m])
+            or rate(otelcol_receiver_refused_log_records[5m])
+          )

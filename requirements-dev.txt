@@ -1,0 +1,4 @@
+-r apps/aiops/requirements.txt
+pyyaml==6.0.5
+pytest==9.2.0
+ruff==0.17.7
