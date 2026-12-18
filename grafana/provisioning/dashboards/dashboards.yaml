@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: persona-observability
+    folder: Persona Dashboards
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
