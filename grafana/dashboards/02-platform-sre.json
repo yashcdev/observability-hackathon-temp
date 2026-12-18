@@ -32,7 +32,7 @@
       "gridPos": { "x": 0, "y": 0, "w": 24, "h": 2 },
       "options": {
         "mode": "markdown",
-        "content": "### \u2699\ufe0f Platform Engineers / SREs \u2014 Agent Execution, LLM & Tool Latency, Retries & Reliability\n**Switch Persona:** [1. DevOps](/d/persona-devops) \u2022 [2. Platform / SRE](/d/persona-sre) \u2022 [3. Product Managers](/d/persona-pm) \u2022 [4. Leadership](/d/persona-leadership)"
+        "content": "### \u2699\ufe0f Platform Engineers / SREs \u2014 Agent Execution, LLM & Tool Latency, Retries & Reliability\n**Switch Persona:** [1. DevOps](/d/persona-devops) \u2022 [2. Platform / SRE](/d/persona-sre) \u2022 [3. Product Managers](/d/persona-pm) \u2022 [4. Leadership](/d/persona-leadership) \u2022 [\ud83e\udd16 AI Chat Assistant](http://localhost:5002)"
       }
     },
     {

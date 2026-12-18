@@ -32,7 +32,7 @@
       "gridPos": { "x": 0, "y": 0, "w": 24, "h": 2 },
       "options": {
         "mode": "markdown",
-        "content": "### \ud83d\udcc8 PMs / Product Managers \u2014 Agent Adoption, Task Completion, Feedback & Quality\n**Switch Persona:** [1. DevOps](/d/persona-devops) \u2022 [2. Platform / SRE](/d/persona-sre) \u2022 [3. Product Managers](/d/persona-pm) \u2022 [4. Leadership](/d/persona-leadership)"
+        "content": "### \ud83d\udcc8 PMs / Product Managers \u2014 Agent Adoption, Task Completion, Feedback & Quality\n**Switch Persona:** [1. DevOps](/d/persona-devops) \u2022 [2. Platform / SRE](/d/persona-sre) \u2022 [3. Product Managers](/d/persona-pm) \u2022 [4. Leadership](/d/persona-leadership) \u2022 [\ud83e\udd16 AI Chat Assistant](http://localhost:5002)"
       }
     },
     {

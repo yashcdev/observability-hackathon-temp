@@ -72,6 +72,7 @@ services:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_USERS_DEFAULT_THEME=dark
+      - GF_INSTALL_PLUGINS=grafana-llm-app
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -81,4 +82,23 @@ services:
       - prometheus
       - loki
       - tempo
+    restart: unless-stopped
+
+  assistant:
+    build: ./assistant
+    container_name: persona-chat-assistant
+    ports:
+      - "5002:5002"
+    environment:
+      - DASHBOARDS_DIR=/dashboards
+      - PROMETHEUS_URL=http://prometheus:9090
+      - LOKI_URL=http://loki:3100
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - LLM_MODEL=${LLM_MODEL:-gpt-4o-mini}
+    volumes:
+      - ./grafana/dashboards:/dashboards:ro
+    depends_on:
+      - prometheus
+      - loki
     restart: unless-stopped
